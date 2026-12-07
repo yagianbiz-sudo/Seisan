@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>唐津 200m確認マップ</title>
+<style>
+  html, body { margin: 0; height: 100%; font: 15px/1.5 system-ui, -apple-system, "Hiragino Sans", "Noto Sans JP", sans-serif; }
+  #map { position: absolute; inset: 0; }
+  .bar { position: absolute; z-index: 5; left: 10px; right: 60px; top: 10px; max-width: 360px;
+    background: #fff; border-radius: 10px; box-shadow: 0 2px 10px rgba(0,0,0,.3); padding: 8px 10px; }
+  .btns { display: flex; flex-wrap: wrap; gap: 6px; }
+  button { font: inherit; padding: 8px 12px; min-height: 42px; border-radius: 8px; border: 1px solid #888; background: #f4f4f4; }
+  button.on { background: #1a73e8; color: #fff; border-color: #1a73e8; }
+  #info { margin-top: 6px; font-size: 14px; }
+  #info.ng { color: #b00020; font-weight: 700; }
+  .note { font-size: 12px; color: #555; margin-top: 4px; }
+  #keyForm { position: absolute; inset: 0; display: none; place-items: center; background: #f2f2f2; padding: 16px; }
+  #keyForm form { background: #fff; padding: 16px; border-radius: 10px; max-width: 420px; box-shadow: 0 2px 10px rgba(0,0,0,.2); }
+  #keyForm input { width: 100%; box-sizing: border-box; font-size: 16px; padding: 10px; margin: 8px 0; }
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<div class="bar" id="bar" hidden>
+  <div class="btns">
+    <button id="btnLoc">現在地</button>
+    <button id="btnClear">円を消す</button>
+    <button id="btnZones">区域</button>
+  </div>
+  <div id="info">地図をタップすると、半径200mの円を描きます。</div>
+  <div class="note">円の中の家は航空写真で目視で数えてください。区域表示は参考で、最終確認は告示・現地で。</div>
+</div>
+
+<div id="keyForm">
+  <form id="kf">
+    <b>Google Maps APIキーを入力</b>
+    <div class="note">Google Cloudで発行した「Maps JavaScript API」のキーを貼り付けてください。この端末のブラウザにだけ保存されます。</div>
+    <input id="keyIn" autocomplete="off" placeholder="AIza...">
+    <button type="submit">保存して開く</button>
+  </form>
+</div>
+
+<script src="config.js"></script>
+<script>
+{
+  const RADIUS = 200;
+  const $ = id => document.getElementById(id);
+  const ZONE_STYLE = {
+    '特定猟具使用禁止区域(銃)': { fillColor: '#0078ff', strokeColor: '#0057e7' },
+    '鳥獣保護区': { fillColor: '#e60078', strokeColor: '#d6006e' },
+  };
+
+  // ---- APIキー：config.js か、この端末に保存したもの ----
+  let key = (window.CONFIG && CONFIG.GOOGLE_MAPS_API_KEY) || '';
+  try { key = key || localStorage.getItem('gmapsKey') || ''; } catch (e) {}
+  if (!key) {
+    $('keyForm').style.display = 'grid';
+    $('kf').onsubmit = e => {
+      e.preventDefault();
+      const k = $('keyIn').value.trim();
+      if (!k) return;
+      try { localStorage.setItem('gmapsKey', k); } catch (e) {}
+      location.reload();
+    };
+  } else {
+    window.gm_authFailure = () => {
+      try { localStorage.removeItem('gmapsKey'); } catch (e) {}
+      alertBox('APIキーが使えませんでした。キーと制限設定を確認し、ページを開き直してください。');
+    };
+    const s = document.createElement('script');
+    s.src = `https://maps.googleapis.com/maps/api/js?key=${encodeURIComponent(key)}&callback=initMap&loading=async&language=ja&region=JP`;
+    s.async = true;
+    document.head.appendChild(s);
+  }
+  function alertBox(msg) { $('bar').hidden = false; $('info').className = 'ng'; $('info').textContent = msg; }
+
+  // ---- KML（Googleマイマップの書き出し）→ GeoJSON ----
+  function kmlToGeoJSON(text) {
+    const doc = new DOMParser().parseFromString(text, 'application/xml');
+    const ring = el => el.textContent.trim().split(/\s+/).map(t => t.split(',').slice(0, 2).map(Number)).filter(p => p.length === 2 && !p.some(isNaN));
+    const feats = [];
+    for (const pm of doc.getElementsByTagName('Placemark')) {
+      const name = pm.getElementsByTagName('name')[0]?.textContent.trim() || '';
+      const desc = pm.getElementsByTagName('description')[0]?.textContent || '';
+      const kind = /鳥獣保護区/.test(name + desc) ? '鳥獣保護区' : '特定猟具使用禁止区域(銃)';
+      for (const pg of pm.getElementsByTagName('Polygon')) {
+        const outer = pg.getElementsByTagName('outerBoundaryIs')[0]?.getElementsByTagName('coordinates')[0];
+        if (!outer) continue;
+        const rings = [ring(outer)];
+        for (const ib of pg.getElementsByTagName('innerBoundaryIs')) {
+          const c = ib.getElementsByTagName('coordinates')[0];
+          if (c) rings.push(ring(c));
+        }
+        feats.push({ type: 'Feature', properties: { kind, name, prohibit_gun: true }, geometry: { type: 'Polygon', coordinates: rings } });
+      }
+    }
+    return { type: 'FeatureCollection', features: feats };
+  }
+
+  // ---- 点が区域内か（GeoJSON Polygon） ----
+  function inRing(p, r) {
+    let c = false;
+    for (let i = 0, j = r.length - 1; i < r.length; j = i++) {
+      const [xi, yi] = r[i], [xj, yj] = r[j];
+      if ((yi > p[1]) !== (yj > p[1]) && p[0] < (xj - xi) * (p[1] - yi) / (yj - yi) + xi) c = !c;
+    }
+    return c;
+  }
+  const inPoly = (p, coords) => inRing(p, coords[0]) && !coords.slice(1).some(h => inRing(p, h));
+
+  // ---- 地図 ----
+  window.initMap = async () => {
+    $('bar').hidden = false;
+    const map = new google.maps.Map($('map'), {
+      center: { lat: 33.45, lng: 129.97 }, zoom: 12,
+      mapTypeId: 'hybrid', gestureHandling: 'greedy',
+      clickableIcons: false, streetViewControl: false, fullscreenControl: false,
+      mapTypeControlOptions: { position: google.maps.ControlPosition.RIGHT_TOP },
+    });
+
+    // 区域データ：zones.kml（マイマップで作成）があればそれを、なければ狩猟マップからの自動抽出を使う
+    let zones = [], fromKml = false;
+    try {
+      const r = await fetch('zones.kml', { cache: 'no-cache' });
+      if (r.ok) { zones = kmlToGeoJSON(await r.text()).features; fromKml = zones.length > 0; }
+    } catch (e) {}
+    if (!zones.length) {
+      try {
+        const r = await fetch('data/huntmap.geojson', { cache: 'no-cache' });
+        if (r.ok) zones = (await r.json()).features.filter(f => f.properties.prohibit_gun);
+      } catch (e) {}
+    }
+    map.data.addGeoJson({ type: 'FeatureCollection', features: zones });
+    let zonesOn = fromKml; // 自動抽出の区域はずれがあるため最初は非表示
+    const styleFn = f => {
+      const s = ZONE_STYLE[f.getProperty('kind')] || ZONE_STYLE['特定猟具使用禁止区域(銃)'];
+      return { ...s, fillOpacity: .22, strokeWeight: 2, clickable: true, visible: zonesOn };
+    };
+    map.data.setStyle(styleFn);
+    $('btnZones').textContent = fromKml ? '区域' : '区域(参考)';
+    $('btnZones').classList.toggle('on', zonesOn);
+    $('btnZones').onclick = () => {
+      zonesOn = !zonesOn;
+      $('btnZones').classList.toggle('on', zonesOn);
+      map.data.setStyle(styleFn);
+    };
+
+    let circle = null, dot = null;
+    function show(latLng, label) {
+      circle?.setMap(null); dot?.setMap(null);
+      circle = new google.maps.Circle({ map, center: latLng, radius: RADIUS, strokeColor: '#ff1744', strokeWeight: 3, fillColor: '#ff1744', fillOpacity: .12, clickable: false });
+      dot = new google.maps.Circle({ map, center: latLng, radius: 4, strokeColor: '#fff', strokeWeight: 2, fillColor: '#ff1744', fillOpacity: 1, clickable: false });
+      const p = [latLng.lng(), latLng.lat()];
+      const hits = zonesOn ? zones.filter(f => inPoly(p, f.geometry.coordinates)) : [];
+      const pos = `${latLng.lat().toFixed(5)}, ${latLng.lng().toFixed(5)}`;
+      if (hits.length) {
+        $('info').className = 'ng';
+        $('info').textContent = `${label}は区域内：` + [...new Set(hits.map(h => (h.properties.kind + ' ' + (h.properties.name || '')).trim()))].join('、') + `（${pos}）`;
+      } else {
+        $('info').className = '';
+        $('info').textContent = `${label}（${pos}）：半径200mの円を表示中。円内の家を数えてください。`;
+      }
+    }
+    map.addListener('click', e => show(e.latLng, 'タップ地点'));
+    map.data.addListener('click', e => show(e.latLng, 'タップ地点'));
+
+    $('btnClear').onclick = () => { circle?.setMap(null); dot?.setMap(null); $('info').className = ''; $('info').textContent = '地図をタップすると、半径200mの円を描きます。'; };
+    $('btnLoc').onclick = () => {
+      if (!navigator.geolocation) return alertBox('この端末では現在地を取得できません。');
+      $('info').className = ''; $('info').textContent = '現在地を取得中…';
+      navigator.geolocation.getCurrentPosition(p => {
+        const ll = new google.maps.LatLng(p.coords.latitude, p.coords.longitude);
+        map.setCenter(ll); map.setZoom(17);
+        show(ll, `現在地（誤差 約${Math.round(p.coords.accuracy)}m）`);
+      }, err => alertBox('現在地を取得できませんでした：' + err.message), { enableHighAccuracy: true, timeout: 15000 });
+    };
+  };
+}
+</script>
+</body>
+</html>
