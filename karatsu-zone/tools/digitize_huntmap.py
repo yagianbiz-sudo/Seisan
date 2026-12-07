@@ -129,8 +129,19 @@ def main(src, dst, debug=None, overlay=None):
         Image.fromarray(dbg).resize((1240, 1754)).save(debug)
     # 地図に重ねる用の画像（図郭内を切り出し）と四隅の経緯度
     if overlay:
-        crop = Image.fromarray(rgb[y0:y1, x0:x1])
-        crop.save(overlay, quality=70)
+        # Webメルカトル地図に重ねるため、行を緯度→メルカトルYの等間隔に並べ替える
+        import math
+        crop = rgb[y0:y1, x0:x1]
+        h = crop.shape[0]
+        lat_t, lat_b = px2ll(x0, y0)[1], px2ll(x0, y1)[1]
+        my = lambda lat: math.log(math.tan(math.pi / 4 + math.radians(lat) / 2))
+        mt, mb = my(lat_t), my(lat_b)
+        rows = []
+        for i in range(h):
+            m = mt + (mb - mt) * (i + 0.5) / h
+            lat = math.degrees(2 * math.atan(math.exp(m)) - math.pi / 2)
+            rows.append(min(h - 1, max(0, int((lat_t - lat) / (lat_t - lat_b) * h))))
+        Image.fromarray(crop[rows]).save(overlay, quality=70)
         corners = [px2ll(x0, y0), px2ll(x1, y0), px2ll(x1, y1), px2ll(x0, y1)]
         json.dump({"image": overlay.split("/")[-1], "coordinates": [[round(a, 6), round(b, 6)] for a, b in corners]},
                   open(overlay.rsplit(".", 1)[0] + ".json", "w"))
